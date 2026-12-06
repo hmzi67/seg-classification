@@ -1,0 +1,33 @@
+[project]
+name = "ganglion"
+version = "0.1.0"
+description = "Ganglion-cell segmentation (hybrid 6-stage Swin + ResNet Mask2Former) followed by diseased/non-diseased classification."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # Intel Macs: PyTorch stopped shipping macOS x86_64 wheels after 2.2.
+    "torch>=2.6 ; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "torch==2.2.2 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "torchvision>=0.21 ; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "torchvision==0.17.2 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "numpy<2 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "numpy",
+    # 4.x everywhere: the Mask2FormerModel patch targets 4.x internals, and 5.x needs torch>=2.6.
+    "transformers>=4.38,<5",
+    "albumentations>=1.3",
+    "scikit-learn",
+    "scipy",
+    "matplotlib",
+    "pillow",
+    "tqdm",
+]
+
+[project.scripts]
+ganglion = "ganglion.cli:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"

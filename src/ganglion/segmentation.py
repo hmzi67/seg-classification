@@ -1,13 +1,19 @@
 """Stage 1: train / evaluate the hybrid Mask2Former for ganglion-cell instance segmentation."""
+import itertools
 import json
 import os
 
+import matplotlib
 import numpy as np
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
 
+from . import resume
 from .config import SEG_CONFIG, get_device, seed_everything
 from .data import build_loaders, build_processor
 from .models import build_hybrid_m2f, load_checkpoint
@@ -80,6 +86,37 @@ def evaluate_mask2former(model, loader, processor, device, score_thr=0.5):
         "recall": rec,
         "f1": 2 * prec * rec / (prec + rec) if prec + rec else 0.0,
     }
+
+
+def validation_loss(model, loader, device):
+    """Mask2Former loss (no aux term) on a held-out loader."""
+    model.eval()
+    total = 0.0
+    with torch.no_grad():
+        for batch in loader:
+            total += model(pixel_values=batch["pixel_values"].to(device),
+                           pixel_mask=batch["pixel_mask"].to(device),
+                           mask_labels=[m.to(device) for m in batch["mask_labels"]],
+                           class_labels=[c.to(device) for c in batch["class_labels"]]).loss.item()
+    return total / len(loader)
+
+
+def plot_curves(history, num_epochs, path):
+    """Train vs validation: loss (every epoch), Dice and F1 (eval epochs)."""
+    fig, axes = plt.subplots(1, 3, figsize=(17, 4.5))
+    for ax, title, keys, epochs in (
+            (axes[0], "Loss", ("train_m2f_loss", "val_loss"), range(1, num_epochs + 1)),
+            (axes[1], "Dice", ("train_dice", "val_dice"), history["eval_epochs"]),
+            (axes[2], "F1", ("train_f1", "val_f1"), history["eval_epochs"])):
+        for key, label in zip(keys, ("train", "validation")):
+            if history[key]:  # a run resumed from an older resume.pt has only the later epochs
+                ax.plot(list(epochs)[-len(history[key]):], history[key], label=label)
+        ax.set_title(title)
+        ax.set_xlabel("epoch")
+        ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
 
 
 def print_metrics(metrics, split="Validation"):
@@ -162,14 +199,16 @@ def train_segmentation(split_root, out_dir, cfg=None, num_workers=2):
     device = get_device()
     print(f"Using device: {device}")
     os.makedirs(out_dir, exist_ok=True)
-    if os.path.exists(os.path.join(out_dir, BEST_CKPT)):  # never hand a previous run's weights on
-        os.remove(os.path.join(out_dir, BEST_CKPT))
+    state = resume.load(out_dir, cfg["num_epochs"])
+    if state is None and os.path.exists(os.path.join(out_dir, BEST_CKPT)):
+        os.remove(os.path.join(out_dir, BEST_CKPT))  # never hand a previous run's weights on
 
     processor = build_processor()
     train_loader, val_loader, test_loader = build_loaders(
         split_root, processor, cfg["batch_size"], num_workers)
 
-    model = build_hybrid_m2f(resnet_pretrained=True).to(device)
+    model = build_hybrid_m2f(resnet_pretrained=True, use_resnet=cfg["use_resnet"],
+                             gated_fusion=cfg["gated_fusion"]).to(device)
     plm = model.model.pixel_level_module
     # Pretrained Swin 1-4 and the new stages 5-6 + aux head start frozen.
     set_trainable(plm.encoder.encoder_original, False)
@@ -186,9 +225,39 @@ def train_segmentation(split_root, out_dir, cfg=None, num_workers=2):
 
     best_loss, best_val_f1 = float("inf"), 0.0
     history = {"train_loss": [], "val_iou": [], "val_dice": [], "val_f1": [],
-               "val_precision": [], "val_recall": []}
+               "val_precision": [], "val_recall": [],
+               "train_m2f_loss": [], "val_loss": [], "train_dice": [], "train_f1": [], "eval_epochs": []}
 
-    for epoch in range(cfg["num_epochs"]):
+    start = 0
+    if state is not None:
+        # Replay the unfreezing done in epochs 0..epoch, rebuild the optimizers for that phase, load their state.
+        done = state["epoch"]
+        model.load_state_dict(state["model"])
+        if done >= cfg["unfreeze_resnet_epoch"]:
+            set_trainable(plm.resnet.layer3, True)
+            set_trainable(plm.resnet.layer4, True)
+        if done >= cfg["unfreeze_swin_new_epoch"]:
+            for m in _new_swin_modules(plm):
+                set_trainable(m, True)
+            swin_new_opt, swin_new_sched = build_swin_new_optimizer_and_scheduler(
+                plm, cfg, cfg["unfreeze_swin_new_epoch"])
+            swin_new_opt.load_state_dict(state["swin_new_opt"])
+            swin_new_sched.load_state_dict(state["swin_new_sched"])
+        if done >= cfg["unfreeze_fpn_epoch"]:
+            set_trainable(plm.decoder, True)
+        if done >= cfg["unfreeze_swin_stage4_epoch"]:
+            set_trainable(plm.encoder.encoder_original, True)
+        optimizer = build_optimizer(model, cfg)
+        scheduler = cosine(optimizer, 0)  # T_max/last_epoch come back from the saved state
+        scheduler.load_state_dict(state["scheduler"])
+        optimizer.load_state_dict(state["optimizer"])  # after the scheduler: restores the current lrs
+        best_loss, best_val_f1, start = state["best_loss"], state["best_val_f1"], done + 1
+        history.update(state["history"])
+        if not history["eval_epochs"]:  # older resume.pt: recover the epochs already evaluated
+            history["eval_epochs"] = [e for e in range(1, start + 1) if e == 1 or e % cfg["eval_every"] == 0]
+        del state
+
+    for epoch in range(start, cfg["num_epochs"]):
         # Progressive unfreezing. ResNet and the FPN decoder are trainable from epoch 0
         # (as in the notebook), so their "unfreeze" steps only rebuild the optimizer.
         if epoch == cfg["unfreeze_resnet_epoch"]:
@@ -211,13 +280,14 @@ def train_segmentation(split_root, out_dir, cfg=None, num_workers=2):
             scheduler = cosine(optimizer, epoch)
 
         model.train()
-        epoch_loss = 0.0
+        epoch_loss = epoch_m2f = 0.0
         for batch in tqdm(train_loader, desc=f"Epoch {epoch + 1:3d}/{cfg['num_epochs']}"):
             ml = [m.to(device) for m in batch["mask_labels"]]
             outputs = model(pixel_values=batch["pixel_values"].to(device),
                             pixel_mask=batch["pixel_mask"].to(device),
                             mask_labels=ml, class_labels=[c.to(device) for c in batch["class_labels"]])
             loss = outputs.loss
+            epoch_m2f += loss.item()
             if swin_new_opt is not None:  # aux loss is on once stages 5-6 are unfrozen
                 aux_logits = plm._last_aux_logits
                 loss = loss + cfg["aux_loss_weight"] * F.binary_cross_entropy_with_logits(
@@ -239,13 +309,21 @@ def train_segmentation(split_root, out_dir, cfg=None, num_workers=2):
 
         avg_loss = epoch_loss / len(train_loader)
         history["train_loss"].append(avg_loss)
-        print(f"Epoch {epoch + 1:3d} | train_loss={avg_loss:.4f}")
+        history["train_m2f_loss"].append(epoch_m2f / len(train_loader))
+        history["val_loss"].append(validation_loss(model, val_loader, device))
+        print(f"Epoch {epoch + 1:3d} | train_loss={avg_loss:.4f} | val_loss={history['val_loss'][-1]:.4f}")
 
         if (epoch + 1) % cfg["eval_every"] == 0 or epoch == 0:
             val_m = evaluate_mask2former(model, val_loader, processor, device, cfg["score_thr"])
             print_metrics(val_m, split=f"Validation (epoch {epoch + 1})")
             for k in ("iou", "dice", "f1", "precision", "recall"):
                 history[f"val_{k}"].append(val_m[k])
+            # Capped at val size: the whole train set would be ~6x the val pass on every eval epoch.
+            train_m = evaluate_mask2former(model, itertools.islice(train_loader, len(val_loader)),
+                                           processor, device, cfg["score_thr"])
+            history["train_dice"].append(train_m["dice"])
+            history["train_f1"].append(train_m["f1"])
+            history["eval_epochs"].append(epoch + 1)
             if val_m["f1"] > best_val_f1:
                 best_val_f1 = val_m["f1"]
                 torch.save(model.state_dict(), os.path.join(out_dir, BEST_CKPT))
@@ -255,9 +333,18 @@ def train_segmentation(split_root, out_dir, cfg=None, num_workers=2):
             best_loss = avg_loss
             torch.save(model.state_dict(), os.path.join(out_dir, "best_m2f_swin_extended_loss.pth"))
 
+        if (epoch + 1) % cfg["resume_every"] == 0 and epoch + 1 < cfg["num_epochs"]:
+            resume.save(out_dir, {
+                "num_epochs": cfg["num_epochs"], "epoch": epoch, "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                "swin_new_opt": swin_new_opt.state_dict() if swin_new_opt else None,
+                "swin_new_sched": swin_new_sched.state_dict() if swin_new_sched else None,
+                "best_loss": best_loss, "best_val_f1": best_val_f1, "history": history})
+
     torch.save(model.state_dict(), os.path.join(out_dir, "final_m2f_swin_extended.pth"))
     with open(os.path.join(out_dir, "training_history.json"), "w") as f:
         json.dump(history, f, indent=2)
+    plot_curves(history, cfg["num_epochs"], os.path.join(out_dir, "training_curves.png"))
     print(f"\n✅ Training complete. Best train loss {best_loss:.4f} | best val F1 {best_val_f1:.4f}")
 
     # Held-out test on the best-F1 checkpoint.
@@ -271,4 +358,5 @@ def train_segmentation(split_root, out_dir, cfg=None, num_workers=2):
     print_metrics(test_metrics, split="TEST (held-out)")
     with open(os.path.join(out_dir, "test_metrics.json"), "w") as f:
         json.dump(test_metrics, f, indent=2)
+    resume.clear(out_dir)
     return best_ckpt

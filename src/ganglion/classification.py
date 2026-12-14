@@ -12,6 +12,7 @@ from sklearn.metrics import (ConfusionMatrixDisplay, classification_report, conf
                              f1_score, roc_auc_score)
 from tqdm import tqdm
 
+from . import resume
 from .config import CLS_CONFIG, get_device, seed_everything
 from .data import build_loaders, build_processor
 from .models import HybridMask2FormerClassifier, build_hybrid_m2f, load_checkpoint
@@ -48,12 +49,13 @@ def train_classifier(split_root, seg_ckpt, out_dir, cfg=None, num_workers=2):
         split_root, processor, cfg["batch_size"], num_workers)
 
     # ResNet weights come from the checkpoint, so skip the ImageNet download.
-    m2f = build_hybrid_m2f(resnet_pretrained=False)
+    m2f = build_hybrid_m2f(resnet_pretrained=False, use_resnet=cfg["use_resnet"],
+                           gated_fusion=cfg["gated_fusion"])
     missing, _ = load_checkpoint(m2f, seg_ckpt, strict=False)  # tolerate HF-internal key drift only
     if any(k.startswith("model.pixel_level_module.") for k in missing):
         # ResNet was built without ImageNet weights, so these must come from the checkpoint.
         raise SystemExit(f"{seg_ckpt} is not a hybrid segmentation checkpoint (pixel-level keys missing).")
-    model = HybridMask2FormerClassifier(m2f, num_classes=2).to(device)
+    model = HybridMask2FormerClassifier(m2f, num_classes=2, branches=cfg["cls_branches"]).to(device)
     model.requires_grad_(True)
 
     optimizer = torch.optim.AdamW(model.get_param_groups(cfg), weight_decay=cfg["weight_decay"])
@@ -66,15 +68,28 @@ def train_classifier(split_root, seg_ckpt, out_dir, cfg=None, num_workers=2):
     criterion = nn.CrossEntropyLoss(label_smoothing=cfg["label_smoothing"])
 
     best_acc, best_f1 = 0.0, 0.0
-    history = {"loss": [], "val_acc": [], "val_f1": []}
-    for epoch in range(cfg["num_epochs"]):
+    history = {"loss": [], "val_acc": [], "val_f1": [], "train_ce": [], "train_acc": [], "val_loss": []}
+    start = 0
+    if (state := resume.load(out_dir, cfg["num_epochs"])) is not None:
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        best_acc, best_f1, start = state["best_acc"], state["best_f1"], state["epoch"] + 1
+        history.update(state["history"])
+        del state
+    for epoch in range(start, cfg["num_epochs"]):
         model.train()
-        epoch_loss = 0.0
+        epoch_loss = epoch_ce = 0.0
+        correct = seen = 0
         for batch in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{cfg['num_epochs']}", leave=False):
             logits, seg_loss = model(batch["pixel_values"].to(device), batch["pixel_mask"].to(device),
                                      [m.to(device) for m in batch["mask_labels"]],
                                      [c.to(device) for c in batch["class_labels"]])
-            loss = criterion(logits, batch["disease_labels"].to(device))
+            labels = batch["disease_labels"].to(device)
+            loss = criterion(logits, labels)
+            epoch_ce += loss.item()
+            correct += (logits.argmax(dim=1) == labels).sum().item()
+            seen += len(labels)
             if seg_loss is not None:
                 loss = loss + cfg["seg_loss_w"] * seg_loss
             optimizer.zero_grad()
@@ -84,7 +99,13 @@ def train_classifier(split_root, seg_ckpt, out_dir, cfg=None, num_workers=2):
             epoch_loss += loss.item()
         scheduler.step()
 
-        y_true, y_pred, _ = predict(model, val_loader, device)
+        y_true, y_pred, y_prob = predict(model, val_loader, device)
+        # softmax(log p) == p, so log-probabilities stand in for the logits predict() does not return.
+        p = torch.tensor(y_prob).clamp(1e-7, 1 - 1e-7)
+        val_loss = criterion(torch.stack([1 - p, p], dim=1).log(), torch.tensor(y_true)).item()
+        history["val_loss"].append(val_loss)
+        history["train_ce"].append(epoch_ce / len(train_loader))  # same quantity as val_loss
+        history["train_acc"].append(correct / seen)  # on the augmented, balanced train set
         acc = sum(p == t for p, t in zip(y_pred, y_true)) / len(y_true)
         f1 = f1_score(y_true, y_pred, average="macro")
         avg_loss = epoch_loss / len(train_loader)
@@ -92,12 +113,16 @@ def train_classifier(split_root, seg_ckpt, out_dir, cfg=None, num_workers=2):
         history["val_acc"].append(acc)
         history["val_f1"].append(f1)
         print(f"Epoch {epoch + 1:3d} | loss={avg_loss:.4f} | lr={optimizer.param_groups[0]['lr']:.2e} "
-              f"| val_acc={acc:.4f} | val_f1={f1:.4f}")
+              f"| train_acc={correct / seen:.4f} | val_loss={val_loss:.4f} | val_acc={acc:.4f} | val_f1={f1:.4f}")
 
         if acc > best_acc or (acc == best_acc and f1 > best_f1) or epoch == 0:
             best_acc, best_f1 = acc, f1
             torch.save(model.state_dict(), os.path.join(out_dir, BEST_CKPT))
             print(f"  ✅ Saved best -> acc={best_acc:.4f} f1={best_f1:.4f}")
+        if (epoch + 1) % cfg["resume_every"] == 0 and epoch + 1 < cfg["num_epochs"]:
+            resume.save(out_dir, {"num_epochs": cfg["num_epochs"], "epoch": epoch, "model": model.state_dict(),
+                                  "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                                  "best_acc": best_acc, "best_f1": best_f1, "history": history})
 
     with open(os.path.join(out_dir, "training_history.json"), "w") as f:
         json.dump(history, f, indent=2)
@@ -117,6 +142,7 @@ def train_classifier(split_root, seg_ckpt, out_dir, cfg=None, num_workers=2):
         print(f"AUC-ROC: could not compute ({e})")
     with open(os.path.join(out_dir, "test_metrics.json"), "w") as f:
         json.dump(report, f, indent=2)
+    resume.clear(out_dir)
 
     fig, ax = plt.subplots(figsize=(6, 5))
     ConfusionMatrixDisplay(confusion_matrix(y_true, y_pred, labels=[0, 1]),
@@ -127,11 +153,12 @@ def train_classifier(split_root, seg_ckpt, out_dir, cfg=None, num_workers=2):
     plt.close(fig)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-    axes[0].plot(history["loss"], label="Train Loss")
-    axes[0].set_title("Loss")
-    axes[1].plot(history["val_acc"], label="Val Acc", color="green")
-    axes[1].plot(history["val_f1"], label="Val F1", color="orange")
-    axes[1].set_title("Validation Metrics")
+    for ax, keys, title in ((axes[0], ("train_ce", "val_loss"), "Loss"),
+                            (axes[1], ("train_acc", "val_acc"), "Accuracy")):
+        for key, label in zip(keys, ("train", "validation")):
+            n = cfg["num_epochs"]
+            ax.plot(range(n - len(history[key]) + 1, n + 1), history[key], label=label)
+        ax.set_title(title)
     for a in axes:
         a.set_xlabel("Epoch")
         a.legend()

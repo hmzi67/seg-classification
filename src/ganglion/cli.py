@@ -1,4 +1,4 @@
-"""`ganglion` command line: split -> train-seg -> train-cls, or `all` for the whole pipeline."""
+"""`ganglion` command line: split -> train-seg -> train-cls, `all` for the whole pipeline, `ablate` for the ablation."""
 import argparse
 import os
 
@@ -44,6 +44,12 @@ def main(argv=None):
     p.add_argument("--out", default="runs", help="writes splits/, seg/, cls/ under this dir")
     _training_args(p)
 
+    p = sub.add_parser("ablate", help="retrain with components switched off; writes ablation_results.csv")
+    p.add_argument("--splits", default="runs/splits")
+    p.add_argument("--out", default="runs/ablation")
+    p.add_argument("--only", nargs="+", help="variant names (the baseline `full` always runs first)")
+    _training_args(p)
+
     args = parser.parse_args(argv)
 
     # Imported lazily so `ganglion --help` stays fast.
@@ -57,6 +63,9 @@ def main(argv=None):
         train_segmentation(args.splits, args.out, _overrides(args), args.num_workers)
     elif args.cmd == "train-cls":
         train_classifier(args.splits, args.seg_ckpt, args.out, _overrides(args), args.num_workers)
+    elif args.cmd == "ablate":
+        from .ablation import run_ablation
+        run_ablation(args.splits, args.out, _overrides(args), args.num_workers, args.only)
     elif args.cmd == "all":
         splits = os.path.join(args.out, "splits")
         prepare_splits(args.images, args.labels, splits)

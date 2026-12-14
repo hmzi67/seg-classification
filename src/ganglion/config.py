@@ -33,6 +33,10 @@ SEG_CONFIG = {
     "aux_loss_weight": 0.2,
     "score_thr": 0.5,
     "eval_every": 5,
+    "resume_every": 5,  # epochs between resume.pt saves (see resume.py)
+    # Architecture switches (the ablation turns them off). Both train stages must agree.
+    "use_resnet": True,
+    "gated_fusion": True,
 }
 
 CLS_CONFIG = {
@@ -48,6 +52,10 @@ CLS_CONFIG = {
     "seg_loss_w": 0.05,
     "grad_clip": 1.0,
     "label_smoothing": 0.1,
+    "resume_every": 5,
+    "use_resnet": True,
+    "gated_fusion": True,
+    "cls_branches": ("fpn", "deep5", "deep6"),
 }
 
 

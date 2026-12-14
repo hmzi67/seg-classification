@@ -61,4 +61,6 @@ def run(cmd: str = DEFAULT_CMD):
 
 @app.local_entrypoint()
 def entry(cmd: str = DEFAULT_CMD, gpu: str = GPU):
-    run.with_options(gpu=gpu).remote(cmd)
+    # spawn, not remote: the job must not die when the local client loses its connection.
+    call = run.with_options(gpu=gpu).spawn(cmd)
+    print(f"spawned {call.object_id}; follow it with `modal app logs` or /runs/train.log on the volume")

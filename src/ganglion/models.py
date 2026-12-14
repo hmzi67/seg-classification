@@ -155,6 +155,7 @@ class ScaleFusion(nn.Module):
 
     def __init__(self, swin_ch: int, resnet_ch: int):
         super().__init__()
+        self.gated = True  # False (ablation): fixed alpha = 0.5; the gate stays built but unused
         gn = min(32, swin_ch // 4)
         self.resnet_proj = nn.Sequential(
             nn.Conv2d(resnet_ch, swin_ch, 1, bias=False), nn.GroupNorm(gn, swin_ch), nn.GELU())
@@ -167,7 +168,7 @@ class ScaleFusion(nn.Module):
             resnet_feat = F.interpolate(resnet_feat, size=swin_feat.shape[-2:],
                                         mode="bilinear", align_corners=False)
         r_proj = self.resnet_proj(resnet_feat)
-        alpha = self.gate(torch.cat([swin_feat, r_proj], dim=1))
+        alpha = self.gate(torch.cat([swin_feat, r_proj], dim=1)) if self.gated else 0.5
         return alpha * swin_feat + (1 - alpha) * r_proj
 
 
@@ -182,8 +183,12 @@ class HybridPixelLevelModuleWithExtendedSwin(nn.Module):
     SWIN_CHANNELS = [96, 192, 384, 768, 1536, 3072]
     RESNET_CHANNELS = [256, 512, 1024, 2048]
 
-    def __init__(self, original_pixel_level_module, resnet_pretrained=True):
+    def __init__(self, original_pixel_level_module, resnet_pretrained=True,
+                 use_resnet=True, gated_fusion=True):
         super().__init__()
+        # Ablation flags only skip computation: every module (and state-dict key) is still built,
+        # so checkpoints stay interchangeable. A mismatched flag therefore does NOT error on load.
+        self.use_resnet = use_resnet
         self.encoder = SwinEncoderExtended(original_pixel_level_module.encoder, None)
         self.decoder = original_pixel_level_module.decoder
         self.resnet = ResNetMultiScaleEncoderExtended(pretrained=resnet_pretrained)
@@ -192,12 +197,17 @@ class HybridPixelLevelModuleWithExtendedSwin(nn.Module):
         self.aux_head = nn.Sequential(
             nn.Conv2d(self.SWIN_CHANNELS[-1], 256, 3, padding=1), nn.GroupNorm(32, 256),
             nn.GELU(), nn.Conv2d(256, 1, 1))
+        for f in self.fusions:
+            f.gated = gated_fusion
         self._last_aux_logits = None  # read by the segmentation training loop
 
     def forward(self, pixel_values, output_hidden_states=False):
-        resnet_feats = self.resnet(pixel_values)
         swin_feats = self.encoder(pixel_values, output_hidden_states=True).feature_maps
-        fused_4 = [f(sf, rf) for f, sf, rf in zip(self.fusions, swin_feats[:4], resnet_feats)]
+        if self.use_resnet:
+            fused_4 = [f(sf, rf) for f, sf, rf in
+                       zip(self.fusions, swin_feats[:4], self.resnet(pixel_values))]
+        else:
+            fused_4 = list(swin_feats[:4])
         decoder_out = self.decoder(fused_4, output_hidden_states=output_hidden_states)
         self._last_aux_logits = self.aux_head(swin_feats[-1])
         return Mask2FormerPixelLevelModuleOutput(
@@ -208,7 +218,7 @@ class HybridPixelLevelModuleWithExtendedSwin(nn.Module):
         )
 
 
-def build_hybrid_m2f(resnet_pretrained=True, pretrained=True):
+def build_hybrid_m2f(resnet_pretrained=True, pretrained=True, use_resnet=True, gated_fusion=True):
     """Mask2Former (COCO swin-small) with the hybrid pixel-level module injected.
 
     pretrained=False builds random weights from the config only (used by tests).
@@ -221,7 +231,8 @@ def build_hybrid_m2f(resnet_pretrained=True, pretrained=True):
         from transformers import Mask2FormerConfig
         m2f = Mask2FormerForUniversalSegmentation(Mask2FormerConfig.from_pretrained(M2F_MODEL_NAME, **kw))
     m2f.model.pixel_level_module = HybridPixelLevelModuleWithExtendedSwin(
-        m2f.model.pixel_level_module, resnet_pretrained=resnet_pretrained)
+        m2f.model.pixel_level_module, resnet_pretrained=resnet_pretrained,
+        use_resnet=use_resnet, gated_fusion=gated_fusion)
     print(f"Hybrid Mask2Former (6-stage Swin) built: {sum(p.numel() for p in m2f.parameters()):,} params")
     return m2f
 
@@ -258,24 +269,30 @@ class HybridMask2FormerClassifier(nn.Module):
     with its Mask2Former loss kept as a small auxiliary term.
     """
 
-    def __init__(self, m2f_backbone, proj_dim: int = 128, num_classes: int = 2):
+    def __init__(self, m2f_backbone, proj_dim: int = 128, num_classes: int = 2,
+                 branches=("fpn", "deep5", "deep6")):
         super().__init__()
+        self.branches = tuple(branches)  # ablation: pooled branches kept in the head's input
         self.m2f = m2f_backbone
         self.pool = nn.AdaptiveAvgPool2d(1)
         self.deep5_pool = DeepStagePool(1536, proj_dim)
         self.deep6_pool = DeepStagePool(3072, proj_dim)
         self.cls_head = nn.Sequential(
-            nn.Flatten(), nn.Linear(256 + proj_dim * 2, 256), nn.ReLU(),
+            nn.Flatten(), nn.Linear(256 * ("fpn" in self.branches) + proj_dim * ("deep5" in self.branches)
+                      + proj_dim * ("deep6" in self.branches), 256), nn.ReLU(),
             nn.Dropout(0.3), nn.Linear(256, num_classes))
 
     def forward(self, pixel_values, pixel_mask=None, mask_labels=None, class_labels=None):
         outputs = self.m2f(pixel_values=pixel_values, pixel_mask=pixel_mask,
                            mask_labels=mask_labels, class_labels=class_labels,
                            output_hidden_states=True)
-        v_fpn = self.pool(outputs.pixel_decoder_last_hidden_state).flatten(1)
-        v_deep5 = self.deep5_pool(outputs.encoder_hidden_states[4])
-        v_deep6 = self.deep6_pool(outputs.encoder_hidden_states[5])
-        cls_logits = self.cls_head(torch.cat([v_fpn, v_deep5, v_deep6], dim=1))
+        feats = {
+            "fpn": lambda: self.pool(outputs.pixel_decoder_last_hidden_state).flatten(1),
+            "deep5": lambda: self.deep5_pool(outputs.encoder_hidden_states[4]),
+            "deep6": lambda: self.deep6_pool(outputs.encoder_hidden_states[5]),
+        }
+        cls_logits = self.cls_head(torch.cat([feats[b]() for b in ("fpn", "deep5", "deep6")
+                                              if b in self.branches], dim=1))
         return cls_logits, (outputs.loss if mask_labels is not None else None)
 
     def get_param_groups(self, cfg):
